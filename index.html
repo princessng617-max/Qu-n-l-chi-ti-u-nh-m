@@ -1,0 +1,946 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Quản Lý Chi Tiêu Nhóm (Quỳnh - Ry - Thanh)</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Chart.js CDN for Visualization -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, addDoc, onSnapshot, collection, query, orderBy, setDoc, updateDoc, where, getDocs, writeBatch, Timestamp, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Khai báo các biến toàn cục (Global Variables provided by Canvas)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        // Khởi tạo Firebase
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+        
+        // Các biến ứng dụng
+        let currentUserId = null;
+        let unsubscribeSnapshot = null;
+        const MEMBERS = ["Quỳnh", "Ry", "Thanh"];
+
+        // ==========================================================
+        // QUAN TRỌNG: ĐƯỜNG DẪN CÔNG KHAI, CHIA SẺ
+        // ==========================================================
+        /**
+         * Trả về đường dẫn Collection công khai, được chia sẻ giữa tất cả người dùng
+         * của ứng dụng này.
+         */
+        const getCollectionPath = () => {
+            // Lưu trữ dữ liệu công khai (shared) cho tất cả người dùng của ứng dụng này
+            // Path: /artifacts/{appId}/public/data/group_expenses_shared
+            return `artifacts/${appId}/public/data/group_expenses_shared`;
+        };
+
+
+        // Hàm khởi tạo và đăng nhập
+        async function initializeAppAndAuth() {
+            try {
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                console.log("Firebase Auth initialized.");
+            } catch (error) {
+                console.error("Lỗi khi khởi tạo Firebase Auth:", error);
+            }
+        }
+
+        // Nghe sự kiện thay đổi trạng thái đăng nhập
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                currentUserId = user.uid;
+                // Hiển thị ID người dùng (quan trọng cho mục đích xác định danh tính và quản lý quyền)
+                document.getElementById('user-id').textContent = `ID: ${currentUserId.substring(0, 8)}...`;
+                document.getElementById('loading-indicator').classList.add('hidden');
+                document.getElementById('main-app-content').classList.remove('hidden');
+                console.log("User ID set:", currentUserId);
+                
+                // Bắt đầu lắng nghe dữ liệu từ đường dẫn công khai
+                setupRealtimeListener(); 
+            } else {
+                console.log("No user signed in.");
+            }
+        });
+
+        // ==========================================================
+        // 4. TÍNH NĂNG CỐT LÕI: NLP VÀ LƯU DỮ LIỆU
+        // ==========================================================
+
+        /**
+         * Gọi API Gemini để phân tích cú pháp nhập liệu tiếng Việt và trả về JSON chuẩn hóa.
+         * @param {string} text - Văn bản chi tiêu do người dùng nhập.
+         */
+        async function nlpAndParse(text) {
+            document.getElementById('loading-overlay').classList.remove('hidden');
+            // Gán API Key rỗng. Canvas sẽ tự động cung cấp trong runtime.
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=`;
+
+            // Xử lý ngày: Đảm bảo ngày/năm mặc định
+            const now = new Date();
+            const defaultDateString = now.toISOString().split('T')[0]; // YYYY-MM-DD
+
+            const systemPrompt = `Bạn là một hệ thống Phân tích Ngôn ngữ Tự nhiên (NLP) chuyên biệt cho việc quản lý chi tiêu nhóm 3 người (Quỳnh, Ry, Thanh). Nhiệm vụ của bạn là phân tích cú pháp chi tiêu tiếng Việt linh hoạt của người dùng và chuyển đổi nó sang định dạng JSON sau. 
+            Nếu không có ngày/giờ cụ thể, hãy dùng ngày hiện tại ${defaultDateString}. 
+            Nếu không có tên người thụ hưởng (Beneficiaries), mặc định là cả 3 người: [Quỳnh, Ry, Thanh].
+            Nếu có từ 'mượn', 'vay', hoặc 'cho vay' thì Type là 'Cho vay', và Beneficiaries chỉ gồm người nhận tiền (người vay).
+            Các giá trị cho Payer và Beneficiaries CHỈ được phép là 'Quỳnh', 'Ry', hoặc 'Thanh'.
+            Cố gắng suy luận để điền đủ 6 trường dữ liệu bắt buộc.`;
+
+            const userQuery = `Phân tích câu chi tiêu này: "${text}"`;
+
+            const payload = {
+                contents: [{ parts: [{ text: userQuery }] }],
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: {
+                        type: "OBJECT",
+                        properties: {
+                            "Time": { "type": "STRING", "description": "Ngày và giờ giao dịch theo định dạng ISO 8601 (ví dụ: YYYY-MM-DDTHH:MM:SSZ). Nếu không có giờ, dùng 12:00:00." },
+                            "Payer": { "type": "STRING", "description": "Tên người chi: Quỳnh, Ry, hoặc Thanh." },
+                            "Amount": { "type": "NUMBER", "description": "Khoản tiền chi (chỉ là số, không có VNĐ hay dấu phẩy, dùng dấu chấm nếu là thập phân)." },
+                            "Description": { "type": "STRING", "description": "Nội dung chi tiết." },
+                            "Beneficiaries": { "type": "ARRAY", "items": { "type": "STRING", "description": "Mảng tên người thụ hưởng (chỉ chứa 'Quỳnh', 'Ry', 'Thanh')." }, "minItems": 1 },
+                            "Type": { "type": "STRING", "description": "Loại giao dịch: 'Chi chung' hoặc 'Cho vay'." }
+                        },
+                        required: ["Time", "Payer", "Amount", "Description", "Beneficiaries", "Type"]
+                    }
+                }
+            };
+
+            try {
+                // Thêm logic backoff để xử lý lỗi API (rất quan trọng)
+                let response = null;
+                const maxRetries = 3;
+                for (let i = 0; i < maxRetries; i++) {
+                    response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (response.ok) break;
+                    
+                    // Nếu không phải lần thử cuối, đợi và thử lại
+                    if (i < maxRetries - 1) {
+                        const delay = Math.pow(2, i) * 1000 + Math.random() * 1000;
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                    } else {
+                        throw new Error(`HTTP error! status: ${response.status}`);
+                    }
+                }
+
+                
+                const result = await response.json();
+                const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+
+                if (!jsonText) {
+                    throw new Error("Không nhận được phản hồi JSON hợp lệ từ API.");
+                }
+
+                const parsedData = JSON.parse(jsonText);
+                
+                document.getElementById('loading-overlay').classList.add('hidden');
+                
+                if (!parsedData || !parsedData.Time || !parsedData.Payer || !parsedData.Amount || !parsedData.Description || !Array.isArray(parsedData.Beneficiaries)) {
+                    displayMessage("LỖI PHÂN TÍCH: API trả về dữ liệu không đầy đủ. Vui lòng nhập rõ hơn.", 'error');
+                    console.error("Dữ liệu phân tích nhận được:", parsedData);
+                    return null;
+                }
+
+                // Chuẩn hóa dữ liệu trước khi lưu
+                const finalData = {
+                    Time: Timestamp.fromDate(new Date(parsedData.Time)),
+                    Payer: parsedData.Payer,
+                    Amount: parseFloat(parsedData.Amount),
+                    Description: parsedData.Description,
+                    Beneficiaries: parsedData.Beneficiaries.filter(b => MEMBERS.includes(b)), // Lọc đảm bảo chỉ là thành viên
+                    Type: parsedData.Type,
+                    IsSettled: false, // Mặc định là chưa quyết toán
+                    CreatedAt: serverTimestamp()
+                };
+
+                return finalData;
+
+            } catch (error) {
+                console.error("Lỗi phân tích NLP hoặc API:", error);
+                document.getElementById('loading-overlay').classList.add('hidden');
+                const errorMsg = error.message.includes("Cannot read properties of undefined") 
+                                 ? "Lỗi phân tích cú pháp dữ liệu JSON. Vui lòng thử lại với câu rõ ràng hơn." 
+                                 : error.message;
+
+                displayMessage(`LỖI HỆ THỐNG: Không thể phân tích chi tiêu. Chi tiết: ${errorMsg}`, 'error');
+                return null;
+            }
+        }
+
+        /**
+         * Lưu giao dịch đã được phân tích vào Firestore.
+         * @param {object} transactionData - Dữ liệu giao dịch đã chuẩn hóa.
+         */
+        async function saveTransaction(transactionData) {
+            if (!currentUserId) {
+                displayMessage("Lỗi: Chưa xác thực người dùng. Đang thử kết nối lại.", 'error');
+                return;
+            }
+
+            try {
+                // SỬ DỤNG PATH CÔNG KHAI
+                const docRef = await addDoc(collection(db, getCollectionPath()), transactionData);
+                console.log("Transaction saved to public collection with ID:", docRef.id);
+                document.getElementById('input-text').value = ''; // Xóa input sau khi lưu
+                displayMessage("Chi tiêu đã được lưu thành công!", 'success');
+            } catch (e) {
+                console.error("Lỗi khi thêm tài liệu: ", e);
+                displayMessage("Lỗi: Không thể lưu chi tiêu vào database. Vui lòng thử lại.", 'error');
+            }
+        }
+
+        // ==========================================================
+        // 2. TÍNH NĂNG CỐT LÕI: SPEECH-TO-TEXT
+        // ==========================================================
+        function startSpeechRecognition() {
+            if (!('webkitSpeechRecognition' in window)) {
+                displayMessage("Trình duyệt không hỗ trợ Nhận dạng Giọng nói. Vui lòng dùng Chrome.", 'error');
+                return;
+            }
+
+            const recognition = new webkitSpeechRecognition();
+            recognition.continuous = false;
+            recognition.lang = 'vi-VN'; // Ngôn ngữ tiếng Việt
+            recognition.interimResults = false;
+            
+            const micIcon = document.getElementById('mic-icon');
+            micIcon.classList.add('text-red-500', 'animate-pulse');
+
+            recognition.onresult = function(event) {
+                const transcript = event.results[0][0].transcript;
+                document.getElementById('input-text').value = transcript;
+                micIcon.classList.remove('text-red-500', 'animate-pulse');
+                
+                // Tự động phân tích sau khi nhận dạng giọng nói
+                processInput();
+            };
+
+            recognition.onerror = function(event) {
+                console.error("Lỗi nhận dạng giọng nói:", event.error);
+                micIcon.classList.remove('text-red-500', 'animate-pulse');
+                
+                let errorMsg = `Lỗi giọng nói: ${event.error}. Vui lòng thử lại.`;
+                if (event.error === 'no-speech') {
+                    errorMsg = 'Không nhận được giọng nói. Vui lòng kiểm tra micro và nói rõ hơn.';
+                } else if (event.error === 'not-allowed') {
+                    errorMsg = 'Truy cập micro bị từ chối. Vui lòng cho phép trình duyệt sử dụng micro.';
+                }
+                displayMessage(errorMsg, 'error');
+            };
+
+            recognition.onend = function() {
+                micIcon.classList.remove('text-red-500', 'animate-pulse');
+            };
+
+            recognition.start();
+            displayMessage("Đang lắng nghe...", 'info');
+        }
+
+        // Hàm xử lý đầu vào tổng hợp (Text hoặc sau STT)
+        async function processInput() {
+            const inputText = document.getElementById('input-text').value.trim();
+            if (!inputText) {
+                displayMessage("Vui lòng nhập hoặc nói nội dung chi tiêu.", 'warning');
+                return;
+            }
+
+            const parsedData = await nlpAndParse(inputText);
+            if (parsedData) {
+                await saveTransaction(parsedData);
+            }
+        }
+
+        // ==========================================================
+        // 3. CẤU TRÚC DỮ LIỆU & LOGIC QUYẾT TOÁN NỢ
+        // ==========================================================
+        let allTransactions = [];
+        let netDebt = {}; // Bảng nợ ròng
+
+        /**
+         * Thiết lập lắng nghe dữ liệu thời gian thực từ Firestore.
+         */
+        function setupRealtimeListener() {
+            if (unsubscribeSnapshot) {
+                unsubscribeSnapshot();
+            }
+
+            // SỬ DỤNG PATH CÔNG KHAI
+            const expensesCollectionRef = collection(db, getCollectionPath());
+            const q = query(expensesCollectionRef, orderBy("Time", "desc")); // Sắp xếp theo thời gian mới nhất
+
+            unsubscribeSnapshot = onSnapshot(q, (snapshot) => {
+                allTransactions = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    ...doc.data()
+                }));
+                console.log("Dữ liệu chi tiêu đã được cập nhật (Shared):", allTransactions.length);
+
+                // Cập nhật tất cả các phần: Bảng chi tiêu, Nợ ròng, Thống kê, Biểu đồ
+                renderTransactionTable(allTransactions);
+                updateAnalytics(allTransactions);
+            }, (error) => {
+                console.error("Lỗi khi lắng nghe dữ liệu:", error);
+                displayMessage("Lỗi kết nối database thời gian thực. Vui lòng kiểm tra console.", 'error');
+            });
+        }
+        
+        /**
+         * Hàm tính toán công nợ ròng (Net Debt)
+         * @param {Array} transactions - Mảng các giao dịch.
+         * @returns {object} Công nợ ròng giữa các thành viên.
+         */
+        function calculateNetDebt(transactions) {
+            let debts = {};
+            MEMBERS.forEach(m1 => {
+                MEMBERS.forEach(m2 => {
+                    if (m1 !== m2) {
+                        debts[`${m1}_${m2}`] = 0; // m1 nợ m2
+                    }
+                });
+            });
+
+            transactions.forEach(tx => {
+                if (tx.IsSettled) return; // Chỉ tính các giao dịch chưa quyết toán
+
+                const payer = tx.Payer;
+                const amount = tx.Amount;
+                const beneficiaries = tx.Beneficiaries || [];
+
+                if (tx.Type === 'Cho vay' && beneficiaries.length === 1 && beneficiaries[0] !== payer) {
+                    // Logic Cho Vay: Người thụ hưởng (người mượn) nợ Payer toàn bộ
+                    const borrower = beneficiaries[0];
+                    if (debts[`${borrower}_${payer}`] !== undefined) {
+                        debts[`${borrower}_${payer}`] += amount;
+                    }
+
+                } else if (tx.Type === 'Chi chung' && beneficiaries.length > 0) {
+                    // Logic Chi Chung: Chia đều cho N người thụ hưởng
+                    const sharePerPerson = amount / beneficiaries.length;
+
+                    beneficiaries.forEach(beneficiary => {
+                        if (beneficiary !== payer) {
+                            // Beneficiary nợ Payer
+                            if (debts[`${beneficiary}_${payer}`] !== undefined) {
+                                debts[`${beneficiary}_${payer}`] += sharePerPerson;
+                            }
+                        }
+                    });
+                }
+            });
+
+            // Gộp và quyết toán nợ ròng: Ai nợ ai cuối cùng?
+            let netDebtResult = {}; // { 'Quỳnh_Ry': 50000 } nghĩa là Quỳnh nợ Ry 50k
+
+            MEMBERS.forEach(m1 => {
+                MEMBERS.forEach(m2 => {
+                    if (m1 < m2) { // Chỉ xem xét cặp nợ 1 chiều
+                        const debt1to2 = debts[`${m1}_${m2}`] || 0; // m1 nợ m2
+                        const debt2to1 = debts[`${m2}_${m1}`] || 0; // m2 nợ m1
+
+                        const net = debt1to2 - debt2to1;
+
+                        if (Math.abs(net) > 1) { // Lớn hơn 1 VNĐ
+                            if (net > 0) {
+                                // m1 nợ m2
+                                netDebtResult[`${m1}_${m2}`] = net;
+                            } else {
+                                // m2 nợ m1
+                                netDebtResult[`${m2}_${m1}`] = -net;
+                            }
+                        }
+                    }
+                });
+            });
+            
+            netDebt = netDebtResult; // Cập nhật biến toàn cục
+            renderDebtBoard(netDebtResult);
+            return netDebtResult;
+        }
+
+        /**
+         * Hiển thị modal xác nhận quyết toán.
+         */
+        function showSettleConfirmation() {
+            if (Object.keys(netDebt).length === 0) {
+                displayMessage("Không có công nợ nào cần quyết toán.", 'warning');
+                return;
+            }
+            document.getElementById('settle-confirm-modal').classList.remove('hidden');
+        }
+        
+        /**
+         * Ẩn modal xác nhận quyết toán.
+         */
+        function hideSettleConfirmation() {
+            document.getElementById('settle-confirm-modal').classList.add('hidden');
+        }
+
+        /**
+         * Hàm đánh dấu tất cả giao dịch chưa quyết toán là đã quyết toán (Thực thi).
+         */
+        async function executeSettle() {
+            hideSettleConfirmation(); // Ẩn modal trước khi thực thi
+
+            if (!currentUserId) {
+                displayMessage("Lỗi: Chưa xác thực người dùng.", 'error');
+                return;
+            }
+
+            document.getElementById('loading-overlay').classList.remove('hidden');
+            const batch = writeBatch(db);
+            let unsettledCount = 0;
+
+            allTransactions.forEach(tx => {
+                if (!tx.IsSettled) {
+                    // SỬ DỤNG PATH CÔNG KHAI
+                    const docRef = doc(db, getCollectionPath(), tx.id);
+                    batch.update(docRef, { IsSettled: true });
+                    unsettledCount++;
+                }
+            });
+
+            try {
+                if (unsettledCount > 0) {
+                    await batch.commit();
+                    displayMessage(`Đã quyết toán thành công ${unsettledCount} giao dịch. Bảng nợ ròng đã được reset.`, 'success');
+                } else {
+                    displayMessage("Không có giao dịch nào cần quyết toán.", 'warning');
+                }
+            } catch (error) {
+                console.error("Lỗi khi quyết toán nợ:", error);
+                displayMessage("Lỗi: Không thể quyết toán nợ. Vui lòng thử lại.", 'error');
+            } finally {
+                document.getElementById('loading-overlay').classList.add('hidden');
+            }
+        }
+        
+        /**
+         * Hàm công khai gọi modal xác nhận quyết toán.
+         */
+        function settleAllDebts() {
+            showSettleConfirmation();
+        }
+
+        // ==========================================================
+        // 4. TÍNH NĂNG PHÂN TÍCH & TRỰC QUAN HÓA
+        // ==========================================================
+
+        let barChartInstance = null;
+        let pieChartInstance = null;
+
+        /**
+         * Tổng hợp chi tiêu theo Ngày/Tuần/Tháng/Tổng cộng và gọi hàm trực quan hóa.
+         * @param {Array} transactions - Mảng các giao dịch.
+         */
+        function updateAnalytics(transactions) {
+            const now = new Date();
+            const todayStr = now.toISOString().split('T')[0];
+            const currentMonth = now.getMonth();
+            const currentYear = now.getFullYear();
+
+            let dailyTotal = 0;
+            let weeklyTotal = 0;
+            let monthlyTotal = 0;
+            let allTimeTotal = 0; // Tổng chi tiêu toàn thời gian
+            let payerDistribution = { "Quỳnh": 0, "Ry": 0, "Thanh": 0 };
+            let weeklyTotals = {}; 
+
+            transactions.forEach(tx => {
+                const txDate = tx.Time.toDate();
+                const txDateStr = txDate.toISOString().split('T')[0];
+                const txMonth = txDate.getMonth();
+                const txYear = txDate.getFullYear();
+                const txAmount = tx.Amount;
+
+                // 1. Tổng hợp chi tiêu
+                allTimeTotal += txAmount; // Cộng dồn TỔNG CỘNG
+
+                if (txDateStr === todayStr) {
+                    dailyTotal += txAmount;
+                }
+                if (txMonth === currentMonth && txYear === currentYear) {
+                    monthlyTotal += txAmount;
+                    payerDistribution[tx.Payer] = (payerDistribution[tx.Payer] || 0) + txAmount;
+                }
+
+                // Tính Weekly Total và chuẩn bị data cho Bar Chart
+                const weekStart = getWeekStartDate(txDate);
+                weeklyTotals[weekStart] = (weeklyTotals[weekStart] || 0) + txAmount;
+
+                // 2. Weekly Total (Tính tuần hiện tại)
+                const currentWeekStart = getWeekStartDate(now);
+                if (weekStart.getTime() === currentWeekStart.getTime()) {
+                    weeklyTotal += txAmount;
+                }
+            });
+
+            // 3. Render các tổng hợp
+            document.getElementById('daily-total').textContent = formatCurrency(dailyTotal);
+            document.getElementById('weekly-total').textContent = formatCurrency(weeklyTotal);
+            document.getElementById('monthly-total').textContent = formatCurrency(monthlyTotal);
+            document.getElementById('all-time-total').textContent = formatCurrency(allTimeTotal); // Render tổng cộng
+
+            // 4. Tính nợ ròng
+            calculateNetDebt(transactions);
+
+            // 5. Trực quan hóa
+            renderBarChart(weeklyTotals);
+            renderPieChart(payerDistribution);
+        }
+
+        /**
+         * Trả về ngày bắt đầu của tuần (Thứ Hai)
+         * @param {Date} date - Ngày bất kỳ
+         * @returns {Date} Ngày bắt đầu tuần
+         */
+        function getWeekStartDate(date) {
+            const d = new Date(date);
+            const day = d.getDay();
+            const diff = d.getDate() - day + (day === 0 ? -6 : 1); // Điều chỉnh để bắt đầu từ Thứ Hai
+            d.setDate(diff);
+            d.setHours(0, 0, 0, 0);
+            return d;
+        }
+
+        /**
+         * Vẽ biểu đồ cột so sánh tổng chi tiêu giữa các tuần.
+         */
+        function renderBarChart(weeklyTotals) {
+            const labels = Object.keys(weeklyTotals)
+                .map(dateStr => new Date(dateStr))
+                .sort((a, b) => a - b)
+                .map(date => `Tuần ${date.toLocaleDateString('vi-VN', { month: 'numeric', day: 'numeric' })}`);
+
+            const data = Object.keys(weeklyTotals)
+                .map(dateStr => new Date(dateStr))
+                .sort((a, b) => a - b)
+                .map(date => weeklyTotals[date.toISOString().split('T')[0]]);
+
+
+            const ctx = document.getElementById('bar-chart').getContext('2d');
+            if (barChartInstance) {
+                barChartInstance.destroy();
+            }
+
+            barChartInstance = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: labels,
+                    datasets: [{
+                        label: 'Tổng Chi Tiêu (VNĐ)',
+                        data: data,
+                        backgroundColor: 'rgba(59, 130, 246, 0.7)',
+                        borderColor: 'rgb(59, 130, 246)',
+                        borderWidth: 1
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: {
+                            beginAtZero: true,
+                            ticks: {
+                                callback: function(value) {
+                                    return formatCurrency(value, false); // Không cần VNĐ trong trục y
+                                }
+                            }
+                        }
+                    },
+                    plugins: {
+                        legend: { display: false },
+                        title: { display: true, text: 'So Sánh Chi Tiêu Qua Các Tuần' },
+                        tooltip: { callbacks: { label: (context) => `${context.dataset.label}: ${formatCurrency(context.parsed.y)}` } }
+                    }
+                }
+            });
+        }
+
+        /**
+         * Vẽ biểu đồ tròn phân bổ chi tiêu theo Người Chi.
+         */
+        function renderPieChart(payerDistribution) {
+            // Lọc ra các thành viên có chi tiêu > 0 để biểu đồ không bị rối
+            const validLabels = [];
+            const validData = [];
+            const allLabels = Object.keys(payerDistribution);
+            const allData = Object.values(payerDistribution);
+            const colors = ['#f87171', '#34d399', '#60a5fa']; // Red, Green, Blue for members
+
+            allLabels.forEach((label, index) => {
+                if (allData[index] > 0) {
+                    validLabels.push(label);
+                    validData.push(allData[index]);
+                }
+            });
+
+            const ctx = document.getElementById('pie-chart').getContext('2d');
+            if (pieChartInstance) {
+                pieChartInstance.destroy();
+            }
+
+            pieChartInstance = new Chart(ctx, {
+                type: 'doughnut',
+                data: {
+                    labels: validLabels,
+                    datasets: [{
+                        data: validData,
+                        backgroundColor: colors.slice(0, validLabels.length),
+                        hoverOffset: 4
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: {
+                        legend: { position: 'right' },
+                        title: { display: true, text: 'Phân Bổ Chi Tiêu Theo Người Chi (Tháng này)' },
+                        tooltip: {
+                            callbacks: {
+                                label: function(context) {
+                                    const value = context.parsed;
+                                    const total = validData.reduce((a, b) => a + b, 0);
+                                    const percentage = total > 0 ? ((value / total) * 100).toFixed(1) : 0;
+                                    return `${context.label}: ${formatCurrency(value)} (${percentage}%)`;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // ==========================================================
+        // 5. RENDER GIAO DIỆN VÀ TIỆN ÍCH
+        // ==========================================================
+
+        /**
+         * Hiển thị bảng quyết toán nợ ròng.
+         * @param {object} netDebtData - Kết quả nợ ròng { 'm1_m2': amount }
+         */
+        function renderDebtBoard(netDebtData) {
+            const container = document.getElementById('debt-board-container');
+            container.innerHTML = '';
+            
+            const pairs = Object.keys(netDebtData).length > 0 ? Object.keys(netDebtData) : [];
+
+            if (pairs.length === 0) {
+                container.innerHTML = '<p class="text-center text-gray-500 py-4">Mọi người đã hòa. Không có khoản nợ ròng nào cần quyết toán!</p>';
+                return;
+            }
+
+            // Tạo danh sách nợ
+            const listHtml = pairs.map(pair => {
+                const [m1, m2] = pair.split('_');
+                const amount = netDebtData[pair];
+                const amountFormatted = formatCurrency(amount);
+                
+                // m2 là người được trả, m1 là người phải trả
+                return `
+                    <li class="flex items-center justify-between p-3 bg-white/70 rounded-lg shadow-sm mb-2 text-sm font-semibold border-l-4 border-yellow-400">
+                        <span class="text-gray-700">${m1}</span>
+                        <span class="text-red-600 font-bold mx-2">NỢ</span>
+                        <span class="text-lg text-red-600">${amountFormatted}</span>
+                        <span class="text-gray-700 mx-2">cho</span>
+                        <span class="text-blue-600">${m2}</span>
+                    </li>
+                `;
+            }).join('');
+
+            container.innerHTML = `
+                <ul class="space-y-2">
+                    ${listHtml}
+                </ul>
+            `;
+        }
+
+
+        /**
+         * Hiển thị bảng danh sách giao dịch.
+         * @param {Array} transactions - Mảng các giao dịch.
+         */
+        function renderTransactionTable(transactions) {
+            const tableBody = document.getElementById('transaction-table-body');
+            tableBody.innerHTML = '';
+
+            transactions.forEach(tx => {
+                const isSettled = tx.IsSettled;
+                const date = tx.Time.toDate();
+                const formattedDate = date.toLocaleDateString('vi-VN', { weekday: 'short', day: '2-digit', month: '2-digit', year: '2-digit' });
+                const amountFormatted = formatCurrency(tx.Amount);
+                const beneficiariesStr = (tx.Beneficiaries || []).join(', '); // Đảm bảo Beneficiaries là mảng
+                const settledClass = isSettled ? 'bg-gray-100 text-gray-400 italic' : 'bg-white hover:bg-gray-50';
+
+                const row = document.createElement('tr');
+                row.className = `border-b ${settledClass}`;
+                row.innerHTML = `
+                    <td class="px-2 py-2 text-xs font-medium text-gray-900">${formattedDate}</td>
+                    <td class="px-2 py-2 text-sm font-bold text-blue-600">${tx.Payer}</td>
+                    <td class="px-2 py-2 text-sm font-semibold text-right text-red-600">${amountFormatted}</td>
+                    <td class="px-2 py-2 text-sm text-gray-700">${tx.Description}</td>
+                    <td class="px-2 py-2 text-xs text-gray-600">${tx.Type === 'Cho vay' ? `(${tx.Type}) ${beneficiariesStr}` : beneficiariesStr}</td>
+                    <td class="px-2 py-2 text-center">
+                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${isSettled ? 'bg-green-100 text-green-800' : 'bg-yellow-100 text-yellow-800'}">
+                            ${isSettled ? 'Đã Q.T' : 'Chưa Q.T'}
+                        </span>
+                    </td>
+                `;
+                tableBody.appendChild(row);
+            });
+        }
+
+
+        /**
+         * Định dạng tiền tệ VNĐ.
+         * @param {number} amount - Số tiền.
+         * @param {boolean} includeUnit - Có thêm đơn vị 'VNĐ' hay không.
+         */
+        function formatCurrency(amount, includeUnit = true) {
+            if (typeof amount !== 'number') return '0 VNĐ';
+            const formatted = amount.toFixed(0).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+            return includeUnit ? `${formatted} VNĐ` : formatted;
+        }
+
+        /**
+         * Hiển thị thông báo (thay thế alert()).
+         * @param {string} message - Nội dung thông báo.
+         * @param {string} type - Loại thông báo ('success', 'error', 'warning', 'info').
+         */
+        function displayMessage(message, type) {
+            const msgBox = document.getElementById('message-box');
+            msgBox.textContent = message;
+            msgBox.className = 'p-3 rounded-xl mb-4 transition-all duration-300 ease-in-out font-medium';
+
+            switch (type) {
+                case 'success':
+                    msgBox.classList.add('bg-green-100', 'text-green-800');
+                    break;
+                case 'error':
+                    msgBox.classList.add('bg-red-100', 'text-red-800');
+                    break;
+                case 'warning':
+                    msgBox.classList.add('bg-yellow-100', 'text-yellow-800');
+                    break;
+                case 'info':
+                    msgBox.classList.add('bg-blue-100', 'text-blue-800');
+                    break;
+                default:
+                    msgBox.classList.add('bg-gray-100', 'text-gray-800');
+            }
+
+            // Tự động ẩn sau 5 giây
+            setTimeout(() => {
+                msgBox.classList.add('opacity-0', 'h-0', 'p-0', 'm-0');
+                msgBox.classList.remove('opacity-100', 'h-auto', 'p-3', 'mb-4');
+            }, 5000);
+            
+            msgBox.classList.remove('opacity-0', 'h-0', 'p-0', 'm-0');
+            msgBox.classList.add('opacity-100', 'h-auto', 'p-3', 'mb-4');
+        }
+
+
+        // Khởi động ứng dụng
+        document.addEventListener('DOMContentLoaded', () => {
+             initializeAppAndAuth();
+             // Liên kết các hàm với window để sử dụng trong HTML
+            window.startSpeechRecognition = startSpeechRecognition;
+            window.processInput = processInput;
+            window.settleAllDebts = settleAllDebts;
+            window.executeSettle = executeSettle; // Thêm hàm thực thi
+            window.hideSettleConfirmation = hideSettleConfirmation; // Thêm hàm ẩn modal
+            window.formatCurrency = formatCurrency;
+        });
+        
+    </script>
+    <style>
+        .container-wrapper {
+            font-family: 'Inter', sans-serif;
+            min-height: 100vh;
+            background-color: #f7f9fb;
+        }
+        .chart-container {
+            position: relative;
+            height: 40vh; /* Thiết lập chiều cao cho biểu đồ */
+            width: 100%;
+        }
+    </style>
+</head>
+<body>
+    <!-- Modal Xác Nhận Quyết Toán (Thay thế window.confirm) -->
+    <div id="settle-confirm-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-75 z-50 flex items-center justify-center transition-opacity duration-300">
+        <div class="bg-white rounded-xl shadow-2xl p-6 max-w-sm w-full transform transition-transform duration-300 scale-95 opacity-0" 
+             style="opacity: 1; transform: scale(1);"
+             onload="this.style.opacity='1'; this.style.transform='scale(1)'">
+            <h3 class="text-lg font-bold text-red-600 mb-4">Xác Nhận Quyết Toán Công Nợ</h3>
+            <p class="text-gray-700 mb-6">Bạn có chắc chắn muốn đánh dấu **tất cả** các giao dịch chưa quyết toán là **Đã Quyết Toán** không? Thao tác này sẽ reset bảng nợ ròng.</p>
+            <div class="flex justify-end space-x-3">
+                <button onclick="hideSettleConfirmation()"
+                        class="px-4 py-2 text-sm font-medium text-gray-700 bg-gray-200 rounded-lg hover:bg-gray-300 transition-colors">
+                    Hủy bỏ
+                </button>
+                <button onclick="executeSettle()"
+                        class="px-4 py-2 text-sm font-medium text-white bg-red-500 rounded-lg hover:bg-red-600 transition-colors shadow-md">
+                    Xác nhận Quyết toán
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <div class="container-wrapper p-4 md:p-8">
+        <!-- Header -->
+        <header class="mb-6 pb-4 border-b border-gray-200">
+            <h1 class="text-3xl font-extrabold text-gray-900 flex items-center">
+                🚀 Chi Tiêu Nhóm 
+                <span class="text-sm font-normal text-blue-500 ml-3 hidden sm:inline-block" id="user-id">ID: Đang tải...</span>
+            </h1>
+            <p class="text-gray-500 mt-1">Quản lý nợ ròng giữa Quỳnh, Ry, và Thanh (Dữ liệu đã được **chia sẻ**)</p>
+        </header>
+
+        <!-- Loading Overlay -->
+        <div id="loading-overlay" class="fixed inset-0 bg-white bg-opacity-80 z-50 flex items-center justify-center hidden">
+            <div class="flex flex-col items-center p-6 bg-white rounded-xl shadow-2xl">
+                <div class="loader ease-linear rounded-full border-4 border-t-4 border-gray-200 h-12 w-12 mb-4" style="border-top-color: #3b82f6; animation: spin 1s linear infinite;"></div>
+                <p class="text-blue-600 font-semibold">Đang xử lý NLP và lưu dữ liệu...</p>
+            </div>
+        </div>
+        
+        <style>
+            @keyframes spin {
+                0% { transform: rotate(0deg); }
+                100% { transform: rotate(360deg); }
+            }
+        </style>
+
+        <div id="loading-indicator" class="text-center py-10 text-gray-500">
+            Đang tải ứng dụng và xác thực người dùng...
+        </div>
+
+        <!-- Main Content (Hidden until Auth is ready) -->
+        <div id="main-app-content" class="hidden">
+            <div id="message-box" class="opacity-0 h-0 p-0 m-0 transition-all duration-300 ease-in-out"></div>
+
+            <!-- SMART INPUT SECTION -->
+            <section class="mb-8 p-5 bg-white shadow-xl rounded-xl">
+                <h2 class="text-xl font-bold mb-4 text-gray-800">Nhập Liệu Thông Minh (NLP + Giọng Nói)</h2>
+                <p class="text-sm text-gray-500 mb-3">Sử dụng cú pháp linh hoạt: "Ai trả Bao nhiêu cho cái gì cho Ai". Ví dụ: "Ry trả 120k cho pizza cho cả 3 người hôm qua".</p>
+                <div class="flex flex-col md:flex-row space-y-3 md:space-y-0 md:space-x-3">
+                    <input type="text" id="input-text" placeholder="Ví dụ: Ry trả 120k cho pizza cho cả 3 người tối nay"
+                           class="flex-grow p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500"
+                           onkeydown="if(event.key === 'Enter') processInput()">
+                    <button onclick="startSpeechRecognition()"
+                            class="flex-shrink-0 flex items-center justify-center px-4 py-3 bg-red-100 text-red-600 font-semibold rounded-lg hover:bg-red-200 transition-colors shadow-md md:w-auto">
+                        <svg id="mic-icon" class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0h6m-3-3v3m0 0a3 3 0 00-3-3h0a3 3 0 00-3 3v3m3-3V4M7 10h10"></path></svg>
+                        Ghi âm
+                    </button>
+                    <button onclick="processInput()"
+                            class="flex-shrink-0 px-6 py-3 bg-blue-600 text-white font-semibold rounded-lg hover:bg-blue-700 transition-colors shadow-lg md:w-auto">
+                        Lưu Chi Tiêu
+                    </button>
+                </div>
+            </section>
+
+            <!-- THỐNG KÊ, NỢ VÀ TRỰC QUAN HÓA -->
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">
+
+                <!-- AGGREGATION & DEBT BOARD (2/3 width on large screen) -->
+                <div class="lg:col-span-2 space-y-6">
+
+                    <!-- A. TỔNG HỢP CHI TIÊU -->
+                    <div class="bg-white p-5 shadow-xl rounded-xl">
+                        <h2 class="text-xl font-bold mb-4 text-gray-800">Tổng Hợp Chi Tiêu</h2>
+                        <div class="grid grid-cols-4 gap-4 text-center">
+                            <div class="p-3 bg-blue-50 rounded-lg shadow-sm">
+                                <p class="text-xs font-medium text-gray-500">Hôm nay</p>
+                                <p id="daily-total" class="text-xl font-extrabold text-blue-600 mt-1">0 VNĐ</p>
+                            </div>
+                            <div class="p-3 bg-green-50 rounded-lg shadow-sm">
+                                <p class="text-xs font-medium text-gray-500">Tuần này</p>
+                                <p id="weekly-total" class="text-xl font-extrabold text-green-600 mt-1">0 VNĐ</p>
+                            </div>
+                            <div class="p-3 bg-yellow-50 rounded-lg shadow-sm">
+                                <p class="text-xs font-medium text-gray-500">Tháng này</p>
+                                <p id="monthly-total" class="text-xl font-extrabold text-yellow-600 mt-1">0 VNĐ</p>
+                            </div>
+                            <!-- TỔNG CỘNG -->
+                            <div class="p-3 bg-indigo-50 rounded-lg shadow-sm">
+                                <p class="text-xs font-medium text-gray-500">Tổng Cộng</p>
+                                <p id="all-time-total" class="text-xl font-extrabold text-indigo-600 mt-1">0 VNĐ</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- C. QUYẾT TOÁN CÔNG NỢ -->
+                    <div class="bg-white p-5 shadow-xl rounded-xl">
+                        <div class="flex justify-between items-center mb-4">
+                            <h2 class="text-xl font-bold text-gray-800">Bảng Quyết Toán Nợ Ròng</h2>
+                            <button onclick="settleAllDebts()"
+                                class="px-3 py-2 text-sm bg-red-500 text-white font-semibold rounded-lg hover:bg-red-600 transition-colors shadow-md">
+                                <svg class="w-4 h-4 inline-block mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                                Đã Quyết Toán (Settle All)
+                            </button>
+                        </div>
+                        <div id="debt-board-container" class="mt-4 min-h-[50px] bg-gray-50 p-3 rounded-lg border">
+                            <p class="text-center text-gray-500 py-4">Đang tính toán...</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- D. TRỰC QUAN HÓA (CHART) - Pie Chart (1/3 width on large screen) -->
+                <div class="lg:col-span-1 bg-white p-5 shadow-xl rounded-xl">
+                    <div class="chart-container">
+                        <canvas id="pie-chart"></canvas>
+                    </div>
+                </div>
+            </div>
+
+            <!-- D. TRỰC QUAN HÓA (CHART) - Bar Chart -->
+            <section class="mb-8 p-5 bg-white shadow-xl rounded-xl">
+                <div class="chart-container h-[400px]">
+                    <canvas id="bar-chart"></canvas>
+                </div>
+            </section>
+
+            <!-- BẢNG DANH SÁCH GIAO DỊCH -->
+            <section class="mb-8 p-5 bg-white shadow-xl rounded-xl">
+                <h2 class="text-xl font-bold mb-4 text-gray-800">Lịch Sử Giao Dịch</h2>
+                <div class="overflow-x-auto rounded-lg border border-gray-200">
+                    <table class="min-w-full divide-y divide-gray-200">
+                        <thead class="bg-gray-50">
+                            <tr>
+                                <th class="px-2 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Thời Gian</th>
+                                <th class="px-2 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Người Chi</th>
+                                <th class="px-2 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Khoản Chi</th>
+                                <th class="px-2 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-5/12">Nội Dung</th>
+                                <th class="px-2 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider w-2/12">Người Thụ Hưởng</th>
+                                <th class="px-2 py-3 text-center text-xs font-medium text-gray-500 uppercase tracking-wider w-1/12">Tình Trạng</th>
+                            </tr>
+                        </thead>
+                        <tbody id="transaction-table-body" class="bg-white divide-y divide-gray-200">
+                            <!-- Data rows will be inserted here by JavaScript -->
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    </div>
+</body>
+</html>
